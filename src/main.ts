@@ -24,6 +24,10 @@ interface OpenInNewTabSettings {
 	splitPreviewMode: boolean;
 	splitDirection: SplitDir;
 	editPaneMode: EditPaneMode;
+	// Plugin IDs (comma- or newline-separated) whose file-open
+	// calls are passed through untouched, so their own explicit
+	// open modes (current tab, new window, split, ...) are honored.
+	ignoredPlugins: string;
 }
 
 const DEFAULT_SETTINGS: OpenInNewTabSettings = {
@@ -33,6 +37,7 @@ const DEFAULT_SETTINGS: OpenInNewTabSettings = {
 	splitPreviewMode: false,
 	splitDirection: "vertical",
 	editPaneMode: "source",
+	ignoredPlugins: "obsidian-advanced-uri",
 };
 
 // Global API for cross-plugin use (e.g. note-toolbar helpers)
@@ -349,7 +354,8 @@ export default class OpenInNewTabPlugin extends Plugin {
 
 			if (
 				!this.settings.enabled ||
-				this.bypassGetLeafPatch
+				this.bypassGetLeafPatch ||
+				this.isCalledFromIgnoredPlugin()
 			) {
 				return this.originalGetLeaf(newLeaf, direction);
 			}
@@ -468,7 +474,10 @@ export default class OpenInNewTabPlugin extends Plugin {
 				return Promise.resolve();
 			}
 
-			if (!this.settings.enabled) {
+			if (
+				!this.settings.enabled ||
+				this.isCalledFromIgnoredPlugin()
+			) {
 				return this.originalOpenLinkText(
 					linktext,
 					sourcePath,
@@ -577,6 +586,36 @@ export default class OpenInNewTabPlugin extends Plugin {
 
 	// --- Helpers ---
 
+	private getIgnoredPluginIds(): string[] {
+		return this.settings.ignoredPlugins
+			.split(/[\s,]+/)
+			.map((id) => id.trim())
+			.filter((id) => id.length > 0);
+	}
+
+	// Obsidian loads each plugin's code under the source name
+	// "plugin:<id>", so a stack frame such as
+	// "plugin:obsidian-advanced-uri:123:45" shows that the current
+	// call originated in that plugin. This also works across awaits,
+	// because a resumed async function is on the stack again.
+	private isCalledFromIgnoredPlugin(): boolean {
+		const ids = this.getIgnoredPluginIds();
+		if (ids.length === 0) return false;
+
+		// The default limit (10 frames) can cut off the calling
+		// plugin's frame when Obsidian's own code sits in between.
+		const errorCtor = Error as ErrorConstructor & {
+			stackTraceLimit?: number;
+		};
+		const previousLimit = errorCtor.stackTraceLimit;
+		errorCtor.stackTraceLimit = 50;
+		const stack = new Error().stack ?? "";
+		errorCtor.stackTraceLimit = previousLimit;
+
+		// The trailing colon prevents "foo" from matching "foo-bar".
+		return ids.some((id) => stack.includes(`plugin:${id}:`));
+	}
+
 	private findLeafWithFile(
 		path: string,
 		exclude?: WorkspaceLeaf | null
@@ -671,6 +710,25 @@ class OpenInNewTabSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.focusNewTab)
 					.onChange((value) => {
 						this.plugin.settings.focusNewTab =
+							value;
+						void this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Ignored plugins")
+			.setDesc(
+				"Plugin IDs, separated by commas or new lines. Files opened by these plugins " +
+					"are left alone, so the plugin's own choice (current tab, new window, split) is respected. " +
+					"Advanced URI's ID is obsidian-advanced-uri."
+			)
+			.addTextArea((text) =>
+				text
+					// eslint-disable-next-line obsidianmd/ui/sentence-case -- a plugin ID, not prose
+					.setPlaceholder("obsidian-advanced-uri")
+					.setValue(this.plugin.settings.ignoredPlugins)
+					.onChange((value) => {
+						this.plugin.settings.ignoredPlugins =
 							value;
 						void this.plugin.saveSettings();
 					})
